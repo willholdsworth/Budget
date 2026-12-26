@@ -2565,6 +2565,8 @@ function getDayEvents(date) {
            const personSettings = data.peopleIncomeSettings && data.peopleIncomeSettings[person.id];
            const pending = personSettings && personSettings.pendingIncomeChange;
 
+           if (isSalaryLogged(person.id, dateStr, person.frequency)) return;
+
            if (pending && dateStr < pending.date) {
                if (isPaydayOnDate(person, day, month, year)) {
                    const nextOldDate = getNextPaymentDate(new Date(dateStr + 'T00:00:00'), person.frequency);
@@ -3169,6 +3171,35 @@ function showImportExportModal() {
     showModal();
 }
 
+function earlyPayWindow(frequency) {
+    return frequency === 'weekly' || frequency === 'biweekly' ? 3 : 10;
+}
+
+function shiftDate(dateStr, days) {
+    const d = new Date(dateStr + 'T12:00:00Z');
+    d.setUTCDate(d.getUTCDate() + days);
+    return d.toISOString().split('T')[0];
+}
+
+function isSalaryLogged(personId, scheduledDate, frequency) {
+    const earliest = shiftDate(scheduledDate, -earlyPayWindow(frequency));
+    return data.paycheckHistory.some(p =>
+        p.personId === personId &&
+        p.type === 'salary' &&
+        (p.date === scheduledDate || p.scheduledDate === scheduledDate ||
+            (!p.isAdditional && p.date >= earliest && p.date < scheduledDate))
+    );
+}
+
+function isScheduledSalary(paycheck, person) {
+    if (paycheck.isAdditional || !person.paymentDate) return false;
+    for (let i = 0; i <= earlyPayWindow(person.frequency); i++) {
+        const [y, m, d] = shiftDate(paycheck.date, i).split('-').map(Number);
+        if (isPaydayOnDate(person, d, m - 1, y)) return true;
+    }
+    return false;
+}
+
 function calculateMonthlyBudget(person) {
     const today = new Date();
     const currentYear = today.getFullYear();
@@ -3182,7 +3213,7 @@ function calculateMonthlyBudget(person) {
     );
 
     const nonSalaryTotal = thisMonthPaychecks
-        .filter(p => p.type !== 'salary' || (!p.isAutoLogged && p.type === 'salary'))
+        .filter(p => p.type !== 'salary' || (!p.isAutoLogged && !isScheduledSalary(p, person)))
         .reduce((sum, p) => sum + p.amount, 0);
 
     const pending = data.peopleIncomeSettings && data.peopleIncomeSettings[person.id] && data.peopleIncomeSettings[person.id].pendingIncomeChange;
@@ -3862,13 +3893,7 @@ function generateHistoricalPayments(personId, person, startDate, income, frequen
             const paymentDate = getDateString(checkDate);
             const monthApplied = `${checkDate.getFullYear()}-${String(checkDate.getMonth() + 1).padStart(2, '0')}`;
            
-            const existingPayment = data.paycheckHistory.find(p =>
-                p.personId === personId &&
-                p.date === paymentDate &&
-                p.type === 'salary'
-            );
-           
-            if (!existingPayment) {
+            if (!isSalaryLogged(personId, paymentDate, frequency)) {
                 data.paycheckHistory.push({
                     id: nextPaycheckId++,
                     personId: personId,
@@ -3894,13 +3919,7 @@ function generateHistoricalPayments(personId, person, startDate, income, frequen
             const paymentDate = getDateString(checkDate);
             const monthApplied = `${checkDate.getFullYear()}-${String(checkDate.getMonth() + 1).padStart(2, '0')}`;
            
-            const existingPayment = data.paycheckHistory.find(p =>
-                p.personId === personId &&
-                p.date === paymentDate &&
-                p.type === 'salary'
-            );
-           
-            if (!existingPayment) {
+            if (!isSalaryLogged(personId, paymentDate, frequency)) {
                 data.paycheckHistory.push({
                     id: nextPaycheckId++,
                     personId: personId,
@@ -3929,13 +3948,7 @@ function generateHistoricalPayments(personId, person, startDate, income, frequen
             const paymentDate = getDateString(checkDate);
             const monthApplied = `${checkDate.getFullYear()}-${String(checkDate.getMonth() + 1).padStart(2, '0')}`;
            
-            const existingPayment = data.paycheckHistory.find(p =>
-                p.personId === personId &&
-                p.date === paymentDate &&
-                p.type === 'salary'
-            );
-           
-            if (!existingPayment) {
+            if (!isSalaryLogged(personId, paymentDate, frequency)) {
                 data.paycheckHistory.push({
                     id: nextPaycheckId++,
                     personId: personId,
@@ -3969,13 +3982,7 @@ function generateHistoricalPayments(personId, person, startDate, income, frequen
             const paymentDate = getDateString(checkDate);
             const monthApplied = `${checkDate.getFullYear()}-${String(checkDate.getMonth() + 1).padStart(2, '0')}`;
            
-            const existingPayment = data.paycheckHistory.find(p =>
-                p.personId === personId &&
-                p.date === paymentDate &&
-                p.type === 'salary'
-            );
-           
-            if (!existingPayment) {
+            if (!isSalaryLogged(personId, paymentDate, frequency)) {
                 data.paycheckHistory.push({
                     id: nextPaycheckId++,
                     personId: personId,
@@ -4011,13 +4018,7 @@ function generateHistoricalPayments(personId, person, startDate, income, frequen
             const paymentDate = getDateString(checkDate);
             const monthApplied = `${checkDate.getFullYear()}-${String(checkDate.getMonth() + 1).padStart(2, '0')}`;
            
-            const existingPayment = data.paycheckHistory.find(p =>
-                p.personId === personId &&
-                p.date === paymentDate &&
-                p.type === 'salary'
-            );
-           
-            if (!existingPayment) {
+            if (!isSalaryLogged(personId, paymentDate, frequency)) {
                 data.paycheckHistory.push({
                     id: nextPaycheckId++,
                     personId: personId,
@@ -4714,6 +4715,7 @@ function showEditPaycheckModal(paycheckId) {
             alert('You cannot set a historical salary entry to a future date. Please choose today or an earlier date.');
             return;
         } else {
+            if (paycheck.isAutoLogged && paycheck.date !== selectedDate && !paycheck.scheduledDate) paycheck.scheduledDate = paycheck.date;
             paycheck.amount = amount;
             paycheck.date = selectedDate;
             paycheck.type = type;
@@ -5846,13 +5848,7 @@ function processElapsedIncome() {
                 continue;
             }
            
-            const existingPaychecks = data.paycheckHistory.filter(p =>
-                p.personId === person.id &&
-                p.date === paymentDate &&
-                p.type === 'salary'
-            );
-           
-            if (existingPaychecks.length === 0) {
+            if (!isSalaryLogged(person.id, paymentDate, person.frequency)) {
                 const currentAmount = activeSettings.currentAmount || person.income;
                
                 data.paycheckHistory.push({
