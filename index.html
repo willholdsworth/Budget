@@ -2235,39 +2235,11 @@ function getDayEvents(date) {
       }
     }
   });
-  const isViewingFutureOrToday = dateStr >= today;
-  if (isViewingFutureOrToday) {
+  if (dateStr >= today) {
     data.people.forEach((person) => {
-      const personSettings = data.peopleIncomeSettings && data.peopleIncomeSettings[person.id];
-      const pending = personSettings && personSettings.pendingIncomeChange;
-      if (isSalaryLogged(person.id, dateStr, person.frequency)) return;
-      if (pending && dateStr < pending.date) {
-        if (isPaydayOnDate(person, day, month, year)) {
-          const nextOldDate = getNextPaymentDate(new Date(dateStr + 'T00:00:00'), person.frequency);
-          const nextOldStr = getDateString(nextOldDate);
-          const isLastBeforePending = nextOldStr >= pending.date;
-          if (!isLastBeforePending && !paydaysForDay.some((p) => p.id === person.id)) {
-            paydaysForDay.push(person);
-          }
-        }
-      } else if (pending && dateStr >= pending.date) {
-        const pendingPerson = {
-          ...person,
-          paymentDate: pending.paymentDate,
-          frequency: pending.frequency,
-          income: pending.income,
-        };
-        if (isPaydayOnDate(pendingPerson, day, month, year)) {
-          if (!paydaysForDay.some((p) => p.id === person.id)) {
-            paydaysForDay.push({ ...person, income: pending.income });
-          }
-        }
-      } else {
-        if (isPaydayOnDate(person, day, month, year)) {
-          if (!paydaysForDay.some((p) => p.id === person.id)) {
-            paydaysForDay.push(person);
-          }
-        }
+      const source = expectedSalary(person, dateStr);
+      if (source && !paydaysForDay.some((p) => p.id === person.id)) {
+        paydaysForDay.push({ ...person, income: source.income });
       }
     });
   }
@@ -2296,63 +2268,52 @@ function getDayEvents(date) {
     })
     .join('');
   return {
+    billItems: billsForDay.map((bill) => ({ amount: bill.amount + (bill.overpayment || 0) })),
+    oneOffItems: oneOffsForDay.map((oneOff) => ({ amount: oneOff.amount })),
     billText,
     paydayText,
     bonusText,
     oneOffText,
   };
 }
+function parseDate(value) {
+  return new Date(getDateString(value) + 'T00:00:00');
+}
+function monthDay(year, month, day) {
+  const lastDay = new Date(year, month + 1, 0).getDate();
+  return new Date(year, month, Math.min(day, lastDay));
+}
+function billSchedule(bill) {
+  const step = { monthly: 1, quarterly: 3, yearly: 12 }[bill.frequency];
+  if (!step || (bill.frequency === 'yearly' && !bill.month)) return null;
+  const created = getDateString(bill.dateCreated);
+  let startMonth = parseDate(created).getMonth();
+  if (bill.frequency === 'yearly') startMonth = bill.month - 1;
+  if (bill.frequency === 'quarterly' && bill.startMonth) startMonth = bill.startMonth - 1;
+  return { step, created, startMonth, day: bill.day || parseDate(bill.date).getDate() };
+}
+function isPaymentFor(payment, dueDate) {
+  return [payment.date, payment.scheduledDate].some(
+    (date) =>
+      date &&
+      (date.slice(0, 7) === dueDate.slice(0, 7) ||
+        (date >= shiftDate(dueDate, -3) && date <= shiftDate(dueDate, 3))),
+  );
+}
 function isBillDueOnDate(bill, date) {
   if (bill.isDeleted) return false;
-  const billCreatedDate = getDateString(bill.dateCreated) || '1970-01-01';
   const checkDate = getDateString(date);
-  const day = new Date(checkDate).getDate();
-  const month = new Date(checkDate).getMonth();
-  const year = new Date(checkDate).getFullYear();
-  if (!bill.isOneOff) {
-    const currentMonth = `${year}-${String(month + 1).padStart(2, '0')}`;
-    const editedPaymentsThisMonth = data.billPayments.filter(
-      (payment) =>
-        payment.billId === bill.id &&
-        payment.date.startsWith(currentMonth) &&
-        new Date(payment.date).getDate() !== bill.day,
-    );
-    if (editedPaymentsThisMonth.length > 0 && day === bill.day) {
-      return false;
-    }
-  }
-  if (bill.isOneOff) {
-    const billDate = getDateString(bill.date);
-    return billDate === checkDate;
-  }
-  const billDay = bill.day || new Date(getDateString(bill.date)).getDate();
-  if (billDay !== day) {
-    return false;
-  }
-  if (bill.frequency === 'monthly') {
-    const billCreatedMonth = new Date(billCreatedDate).getMonth();
-    const billCreatedYear = new Date(billCreatedDate).getFullYear();
-    return year > billCreatedYear || (year === billCreatedYear && month >= billCreatedMonth);
-  } else if (bill.frequency === 'quarterly') {
-    const billStartMonth = bill.startMonth || new Date(billCreatedDate).getMonth() + 1;
-    let quarterMonths = [];
-    for (let k = 0; k < 4; k++) {
-      quarterMonths.push(((billStartMonth - 1 + k * 3) % 12) + 1);
-    }
-    if (quarterMonths.includes(month + 1)) {
-      const billCreatedYear = new Date(billCreatedDate).getFullYear();
-      const firstQuarterMonth = billStartMonth - 1;
-      return year > billCreatedYear || (year === billCreatedYear && month >= firstQuarterMonth);
-    }
-  } else if (bill.frequency === 'yearly' && bill.month) {
-    if (bill.month - 1 === month) {
-      const billCreatedYear = new Date(billCreatedDate).getFullYear();
-      return (
-        year > billCreatedYear || (year === billCreatedYear && month >= new Date(billCreatedDate).getMonth())
-      );
-    }
-  }
-  return false;
+  if (bill.isOneOff) return getDateString(bill.date) === checkDate;
+  const schedule = billSchedule(bill);
+  if (!schedule || checkDate.slice(0, 7) < schedule.created.slice(0, 7)) return false;
+  const due = parseDate(checkDate);
+  if ((due.getMonth() - schedule.startMonth) % schedule.step !== 0) return false;
+  if (due.getDate() !== monthDay(due.getFullYear(), due.getMonth(), schedule.day).getDate()) return false;
+  return !data.billPayments.some(
+    (payment) =>
+      payment.billId === bill.id &&
+      [payment.date, payment.scheduledDate].some((d) => d && d.startsWith(checkDate.slice(0, 7))),
+  );
 }
 function navigateCalendar(direction) {
   let newMonth = currentViewMonth + direction;
@@ -2371,7 +2332,7 @@ function navigateCalendar(direction) {
 function frequencyToMonthly(amount, frequency) {
   switch (frequency) {
     case 'weekly':
-      return amount * 4.33;
+      return (amount * 52) / 12;
     case 'biweekly':
       return (amount * 26) / 12;
     case 'monthly':
@@ -2733,148 +2694,66 @@ function incomeSinceLastPayday(person) {
   if (!start || start < shiftDate(today, -45)) return null;
   return paid.filter((p) => p.date >= start).reduce((sum, p) => sum + p.amount, 0);
 }
+function salaryDueDate(paycheck, person) {
+  if (paycheck.scheduledDate) return paycheck.scheduledDate;
+  if (paycheck.isAdditional || !person.paymentDate) return paycheck.date;
+  for (let i = 0; i <= earlyPayWindow(person.frequency); i++) {
+    const date = shiftDate(paycheck.date, i);
+    const [y, m, d] = date.split('-').map(Number);
+    if (isPaydayOnDate(person, d, m - 1, y)) return date;
+  }
+  return paycheck.date;
+}
+function expectedSalary(person, dateStr) {
+  if (dateStr < getDateString() || isSalaryLogged(person.id, dateStr, person.frequency)) return null;
+  const pending = data.peopleIncomeSettings?.[person.id]?.pendingIncomeChange;
+  const date = parseDate(dateStr);
+  const paysOn = (source) =>
+    dateStr >= getDateString(source.paymentDate) &&
+    isPaydayOnDate(source, date.getDate(), date.getMonth(), date.getFullYear());
+  if (pending && dateStr >= pending.date) {
+    const changed = {
+      ...person,
+      income: pending.income,
+      frequency: pending.frequency,
+      paymentDate: pending.paymentDate,
+    };
+    return paysOn(changed) ? changed : null;
+  }
+  if (!paysOn(person)) return null;
+  if (pending && getDateString(getNextPaymentDate(date, person.frequency)) >= pending.date) return null;
+  return person;
+}
 function calculateMonthlyBudget(person) {
   if (data.incomePeriod === 'payday') {
     const total = incomeSinceLastPayday(person);
     if (total !== null) return total;
   }
-  const today = new Date();
-  const currentYear = today.getFullYear();
-  const currentMonth = today.getMonth();
-  const currentMonthStr = `${currentYear}-${String(currentMonth + 1).padStart(2, '0')}`;
-  const monthStart = new Date(currentYear, currentMonth, 1);
-  const monthEnd = new Date(currentYear, currentMonth + 1, 0);
-  const thisMonthPaychecks = data.paycheckHistory.filter(
-    (p) => p.personId === person.id && p.date.startsWith(currentMonthStr),
-  );
-  const nonSalaryTotal = thisMonthPaychecks
-    .filter((p) => p.type !== 'salary' || (!p.isAutoLogged && !isScheduledSalary(p, person)))
-    .reduce((sum, p) => sum + p.amount, 0);
-  const pending =
-    data.peopleIncomeSettings &&
-    data.peopleIncomeSettings[person.id] &&
-    data.peopleIncomeSettings[person.id].pendingIncomeChange;
-  function countPeriodPaydays(income, frequency, paymentDateStr, fromDate, untilDate) {
-    if (!income || !frequency || !paymentDateStr) return 0;
-    if (frequency === 'weekly' || frequency === 'biweekly') {
-      const step = frequency === 'weekly' ? 7 : 14;
-      const anchor = new Date(getDateString(paymentDateStr));
-      let checkDate = new Date(anchor);
-      while (checkDate > fromDate) checkDate.setDate(checkDate.getDate() - step);
-      while (checkDate < fromDate) checkDate.setDate(checkDate.getDate() + step);
-      let total = 0;
-      while (checkDate <= untilDate) {
-        if (checkDate.getFullYear() === currentYear && checkDate.getMonth() === currentMonth) total += income;
-        checkDate.setDate(checkDate.getDate() + step);
-      }
-      return total;
-    }
-    if (frequency === 'monthly') {
-      const payDay = new Date(getDateString(paymentDateStr)).getDate();
-      const payDate = new Date(currentYear, currentMonth, payDay);
-      return payDate >= fromDate && payDate <= untilDate ? income : 0;
-    }
-    return frequencyToMonthly(income, frequency);
-  }
-  if (pending && pending.date.startsWith(currentMonthStr)) {
-    const pendingStart = new Date(pending.date + 'T00:00:00');
-    const dayBeforePending = new Date(pendingStart);
-    dayBeforePending.setDate(dayBeforePending.getDate() - 1);
-    const oldTotal =
-      person.income && person.frequency && person.paymentDate
-        ? countPeriodPaydays(
-            person.income,
-            person.frequency,
-            person.paymentDate,
-            monthStart,
-            dayBeforePending,
-          )
-        : 0;
-    const newTotal =
-      pending.income && pending.frequency && pending.paymentDate
-        ? countPeriodPaydays(pending.income, pending.frequency, pending.paymentDate, pendingStart, monthEnd)
-        : 0;
-    return oldTotal + newTotal + nonSalaryTotal;
-  }
-  if (person.income && person.frequency) {
-    if ((person.frequency === 'weekly' || person.frequency === 'biweekly') && person.paymentDate) {
-      return (
-        countPeriodPaydays(person.income, person.frequency, person.paymentDate, monthStart, monthEnd) +
-        nonSalaryTotal
-      );
-    }
-    return frequencyToMonthly(person.income, person.frequency) + nonSalaryTotal;
-  }
-  return nonSalaryTotal;
-}
-function getPaydayItemsFromEvents(dayEvents) {
-  if (!dayEvents.paydayText) return [];
-  const paydayItems = [];
-  const regex = /<span[^>]*>([^<]*?Payday:[^<]*?)(\d[\d,.]+)<\/span>/g;
-  let match;
-  let matches = [...dayEvents.paydayText.matchAll(regex)];
-  if (matches.length > 0) {
-    matches.forEach((match) => {
-      if (match[1]) {
-        const fullText = match[1].trim();
-        const parts = fullText.split(':');
-        if (parts.length >= 1) {
-          const name = parts[0].trim();
-          const amountStr = match[2].trim();
-          const amount = parseFloat(amountStr.replace(/[£$€¥,]/g, '')) || 0;
-          paydayItems.push({ name, amount });
-        }
-      }
-    });
-  }
-  if (paydayItems.length === 0) {
-    const plainText = dayEvents.paydayText.replace(/<[^>]*>/g, ' ');
-    const paydayMatches = plainText.match(/([^\s:]+(?:\s+[^\s:]+)*?)\s*Payday\s*:\s*([\d,.]+)/g) || [];
-    paydayMatches.forEach((matchText) => {
-      const parts = matchText.split(':');
-      if (parts.length >= 2) {
-        const nameWithPayday = parts[0].trim();
-        const name = nameWithPayday.replace(/\s+Payday$/, '');
-        const amountStr = parts[1].trim();
-        const amount = parseFloat(amountStr.replace(/[£$€¥,]/g, '')) || 0;
-        paydayItems.push({ name, amount });
-      }
-    });
-  }
-  if (paydayItems.length === 0) {
-    const paydayNameRegex = /<span class="payday-name"[^>]*>(.*?)<\/span>/g;
-    const paydayNameMatches = [...dayEvents.paydayText.matchAll(paydayNameRegex)];
-    paydayNameMatches.forEach((match) => {
-      const content = match[1];
-      const nameMatch = content.match(/^(.*?)\s+Payday:\s*([\d,.]+)/);
-      if (nameMatch) {
-        const name = nameMatch[1].trim();
-        const amountStr = nameMatch[2].trim();
-        const amount = parseFloat(amountStr.replace(/[£$€¥,]/g, '')) || 0;
-        paydayItems.push({ name, amount });
-      }
-    });
-  }
-  return paydayItems;
-}
-function getBonusItemsFromEvents(dayEvents) {
-  if (!dayEvents.bonusText) return [];
-  const bonusItems = [];
-  const bonusTextWithoutHTML = dayEvents.bonusText.replace(/<[^>]*>/g, '|');
-  const bonusParts = bonusTextWithoutHTML.split('|').filter((part) => part.trim() && part.includes(':'));
-  bonusParts.forEach((part) => {
-    const nameAmountParts = part.split(':');
-    if (nameAmountParts.length === 2) {
-      const name = nameAmountParts[0].trim();
-      const amountStr = nameAmountParts[1].trim();
-      const amount = parseFloat(amountStr.replace(/[£$€¥,]/g, '')) || 0;
-      bonusItems.push({ name, amount });
-    }
+  const month = getDateString().slice(0, 7);
+  const scheduled = person.paymentDate && ['weekly', 'biweekly', 'monthly'].includes(person.frequency);
+  let total = 0;
+  data.paycheckHistory.forEach((p) => {
+    if (p.personId !== person.id) return;
+    const regular = p.type === 'salary' && (p.isAutoLogged || isScheduledSalary(p, person));
+    if (regular && !scheduled) return;
+    if ((regular ? salaryDueDate(p, person) : p.date).startsWith(month)) total += p.amount;
   });
-  return bonusItems;
+  if (!scheduled) {
+    return total + (person.income ? frequencyToMonthly(person.income, person.frequency) : 0);
+  }
+  const today = parseDate(getDateString());
+  const daysInMonth = new Date(today.getFullYear(), today.getMonth() + 1, 0).getDate();
+  for (let day = 1; day <= daysInMonth; day++) {
+    const source = expectedSalary(person, `${month}-${String(day).padStart(2, '0')}`);
+    if (source) total += source.income || 0;
+  }
+  return total;
 }
 function calculateIncomeRatio() {
-  const incomes = data.people.map((p) => ({ id: p.id, income: calculateMonthlyBudget(p) }));
+  const incomes = data.people.map((p) => ({
+    id: p.id,
+    income: p.income ? frequencyToMonthly(p.income, p.frequency) : 0,
+  }));
   const totalIncome = incomes.reduce((sum, p) => sum + p.income, 0);
   return incomes.map((p) => ({
     id: p.id,
@@ -2897,23 +2776,12 @@ function calculateWeightedShare(billAmount, personId, useWeighted = false) {
   const personRatio = incomeRatios.find((r) => r.id === personId)?.ratio || 1 / data.people.length;
   return billAmount * personRatio;
 }
-function calculateSetAsideAmount(billAmount, frequency, isDebt, interestRate, currentDebtBalance) {
-  if (frequency === 'monthly') {
-    return 0;
-  }
-  const periods = frequency === 'quarterly' ? 3 : 12;
-  if (isDebt && interestRate && interestRate > 0 && currentDebtBalance > 0) {
-    const monthlyRate = interestRate / 100 / 12;
-    let debtGrowth = 0;
-    let tempBalance = currentDebtBalance;
-    for (let i = 0; i < periods; i++) {
-      debtGrowth += tempBalance * monthlyRate;
-      tempBalance += tempBalance * monthlyRate;
-    }
-    const adjustedPayment = billAmount + debtGrowth / periods;
-    return adjustedPayment / periods;
-  }
-  return billAmount / periods;
+function monthlyBillAmount(bill) {
+  const month = getDateString().slice(0, 7);
+  if (bill.isOneOff && !getDateString(bill.date).startsWith(month)) return 0;
+  const payment = data.billPayments.find((p) => p.billId === bill.id && p.date.startsWith(month));
+  const amount = payment ? payment.amount : bill.amount + (bill.overpayment || 0);
+  return bill.isOneOff ? amount : frequencyToMonthly(amount, bill.frequency);
 }
 function flashBtnConfirm(btn) {
   if (!btn) return;
@@ -3000,12 +2868,10 @@ function applyPersonIncomeUpdate(personId) {
     const allPaychecks = data.paycheckHistory.filter(
       (p) => p.personId === personId && p.type === 'salary' && p.isAutoLogged,
     );
-    const paychecksToRemove = allPaychecks.filter((p) => {
-      return p.date >= newStartDate;
-    });
+    const paychecksToRemove = allPaychecks.filter((p) => !p.isEdited && p.date >= newStartDate);
     if (paychecksToRemove.length > 0) {
       data.paycheckHistory = data.paycheckHistory.filter(
-        (p) => !(p.personId === personId && p.type === 'salary' && p.isAutoLogged && p.date >= newStartDate),
+        (p) => !paychecksToRemove.includes(p),
       );
     }
     generateHistoricalPayments(personId, person, new Date(newStartDate), income, frequency, employer);
@@ -3017,6 +2883,8 @@ function applyPersonIncomeUpdate(personId) {
         p.type === 'salary' &&
         p.isAutoLogged &&
         !p.isAdditional &&
+        !p.isEdited &&
+        p.amount === oldIncome &&
         (!effectiveFrom || p.date >= effectiveFrom),
     );
     paychecksToUpdate.forEach((paycheck) => {
@@ -3028,7 +2896,7 @@ function applyPersonIncomeUpdate(personId) {
     generateHistoricalPayments(
       personId,
       person,
-      new Date(getDateString(paymentDate)),
+      parseDate(paymentDate),
       income,
       frequency,
       employer,
@@ -3047,8 +2915,8 @@ function applyPersonIncomeUpdate(personId) {
     lastPaymentDate: paymentDate,
     nextPaymentDate: paymentDate
       ? isFutureDate
-        ? getDateString(new Date(getDateString(paymentDate)))
-        : getDateString(getNextPaymentDate(new Date(getDateString(paymentDate)), frequency))
+        ? getDateString(parseDate(paymentDate))
+        : getDateString(getNextPaymentDate(parseDate(paymentDate), frequency))
       : null,
     currentAmount: income,
   };
@@ -3241,6 +3109,8 @@ function updatePersonIncome(personId) {
         p.type === 'salary' &&
         p.isAutoLogged &&
         !p.isAdditional &&
+        !p.isEdited &&
+        (hasDateChange || hasFrequencyChange || p.amount === oldIncome) &&
         p.date >= selectedDate,
     );
     const affectedCount = existingPaychecks.length;
@@ -3316,145 +3186,30 @@ function updatePersonIncome(personId) {
   saveDataToLocalStorage();
 }
 function generateHistoricalPayments(personId, person, startDate, income, frequency, employer) {
+  if (!['weekly', 'biweekly', 'monthly', 'quarterly', 'yearly'].includes(frequency)) return;
   const today = getDateString();
-  const startDateStr = getDateString(startDate);
-  let checkDate = new Date(startDateStr);
-  const loggedDates = [];
-  if (startDateStr > today) return;
-  if (frequency === 'weekly') {
-    while (getDateString(checkDate) <= today) {
-      const paymentDate = getDateString(checkDate);
-      const monthApplied = `${checkDate.getFullYear()}-${String(checkDate.getMonth() + 1).padStart(2, '0')}`;
-      if (!isSalaryLogged(personId, paymentDate, frequency)) {
-        data.paycheckHistory.push({
-          id: nextPaycheckId++,
-          personId: personId,
-          personName: person.name,
-          type: 'salary',
-          amount: income,
-          date: paymentDate,
-          description: employer || '',
-          employer: employer,
-          frequency: frequency,
-          isAutoLogged: true,
-          isHistorical: paymentDate !== today,
-          monthApplied: monthApplied,
-        });
-        loggedDates.push(paymentDate);
-      }
-      checkDate.setDate(checkDate.getDate() + 7);
-    }
-  } else if (frequency === 'biweekly') {
-    while (getDateString(checkDate) <= today) {
-      const paymentDate = getDateString(checkDate);
-      const monthApplied = `${checkDate.getFullYear()}-${String(checkDate.getMonth() + 1).padStart(2, '0')}`;
-      if (!isSalaryLogged(personId, paymentDate, frequency)) {
-        data.paycheckHistory.push({
-          id: nextPaycheckId++,
-          personId: personId,
-          personName: person.name,
-          type: 'salary',
-          amount: income,
-          date: paymentDate,
-          description: employer || '',
-          employer: employer,
-          frequency: frequency,
-          isAutoLogged: true,
-          isHistorical: paymentDate !== today,
-          monthApplied: monthApplied,
-        });
-        loggedDates.push(paymentDate);
-      }
-      checkDate.setDate(checkDate.getDate() + 14);
-    }
-  } else if (frequency === 'monthly') {
-    const paymentDay = checkDate.getDate();
-    checkDate = new Date(checkDate.getFullYear(), checkDate.getMonth(), paymentDay);
-    while (getDateString(checkDate) <= today) {
-      const paymentDate = getDateString(checkDate);
-      const monthApplied = `${checkDate.getFullYear()}-${String(checkDate.getMonth() + 1).padStart(2, '0')}`;
-      if (!isSalaryLogged(personId, paymentDate, frequency)) {
-        data.paycheckHistory.push({
-          id: nextPaycheckId++,
-          personId: personId,
-          personName: person.name,
-          type: 'salary',
-          amount: income,
-          date: paymentDate,
-          description: employer || '',
-          employer: employer,
-          frequency: frequency,
-          isAutoLogged: true,
-          isHistorical: paymentDate !== today,
-          monthApplied: monthApplied,
-        });
-        loggedDates.push(paymentDate);
-      }
-      const nextYear = checkDate.getMonth() === 11 ? checkDate.getFullYear() + 1 : checkDate.getFullYear();
-      const nextMonth = checkDate.getMonth() === 11 ? 0 : checkDate.getMonth() + 1;
-      const daysInNextMonth = new Date(nextYear, nextMonth + 1, 0).getDate();
-      const actualDay = paymentDay > daysInNextMonth ? daysInNextMonth : paymentDay;
-      checkDate = new Date(nextYear, nextMonth, actualDay);
-    }
-  } else if (frequency === 'quarterly') {
-    const paymentDay = checkDate.getDate();
-    checkDate = new Date(checkDate.getFullYear(), checkDate.getMonth(), paymentDay);
-    while (getDateString(checkDate) <= today) {
-      const paymentDate = getDateString(checkDate);
-      const monthApplied = `${checkDate.getFullYear()}-${String(checkDate.getMonth() + 1).padStart(2, '0')}`;
-      if (!isSalaryLogged(personId, paymentDate, frequency)) {
-        data.paycheckHistory.push({
-          id: nextPaycheckId++,
-          personId: personId,
-          personName: person.name,
-          type: 'salary',
-          amount: income,
-          date: paymentDate,
-          description: employer || '',
-          employer: employer,
-          frequency: frequency,
-          isAutoLogged: true,
-          isHistorical: paymentDate !== today,
-          monthApplied: monthApplied,
-        });
-        loggedDates.push(paymentDate);
-      }
-      const nextMonth = checkDate.getMonth() + 3;
-      const nextYear = nextMonth >= 12 ? checkDate.getFullYear() + 1 : checkDate.getFullYear();
-      const actualNextMonth = nextMonth >= 12 ? nextMonth - 12 : nextMonth;
-      const daysInTargetMonth = new Date(nextYear, actualNextMonth + 1, 0).getDate();
-      const actualDay = paymentDay > daysInTargetMonth ? daysInTargetMonth : paymentDay;
-      checkDate = new Date(nextYear, actualNextMonth, actualDay);
-    }
-  } else if (frequency === 'yearly') {
-    const paymentDay = checkDate.getDate();
-    const paymentMonth = checkDate.getMonth();
-    checkDate = new Date(checkDate.getFullYear(), paymentMonth, paymentDay);
-    while (getDateString(checkDate) <= today) {
-      const paymentDate = getDateString(checkDate);
-      const monthApplied = `${checkDate.getFullYear()}-${String(checkDate.getMonth() + 1).padStart(2, '0')}`;
-      if (!isSalaryLogged(personId, paymentDate, frequency)) {
-        data.paycheckHistory.push({
-          id: nextPaycheckId++,
-          personId: personId,
-          personName: person.name,
-          type: 'salary',
-          amount: income,
-          date: paymentDate,
-          description: employer || '',
-          employer: employer,
-          frequency: frequency,
-          isAutoLogged: true,
-          isHistorical: paymentDate !== today,
-          monthApplied: monthApplied,
-        });
-        loggedDates.push(paymentDate);
-      }
-      const nextYear = checkDate.getFullYear() + 1;
-      const daysInTargetMonth = new Date(nextYear, paymentMonth + 1, 0).getDate();
-      const actualDay = paymentDay > daysInTargetMonth ? daysInTargetMonth : paymentDay;
-      checkDate = new Date(nextYear, paymentMonth, actualDay);
-    }
+  const anchorDay = startDate.getDate();
+  for (
+    let date = startDate;
+    getDateString(date) <= today;
+    date = getNextPaymentDate(date, frequency, anchorDay)
+  ) {
+    const paymentDate = getDateString(date);
+    if (isSalaryLogged(personId, paymentDate, frequency)) continue;
+    data.paycheckHistory.push({
+      id: nextPaycheckId++,
+      personId: personId,
+      personName: person.name,
+      type: 'salary',
+      amount: income,
+      date: paymentDate,
+      description: employer || '',
+      employer: employer,
+      frequency: frequency,
+      isAutoLogged: true,
+      isHistorical: paymentDate !== today,
+      monthApplied: paymentDate.slice(0, 7),
+    });
   }
 }
 function updatePersonSavingsExpenses(personId) {
@@ -3464,8 +3219,8 @@ function updatePersonSavingsExpenses(personId) {
   const oldExpenses = person.expenses || 0;
   const savings = parseFloat($(`savings-${personId}`).value) || 0;
   const expenses = parseFloat($(`expenses-${personId}`).value) || 0;
-  const today = new Date().toISOString().split('T')[0];
-  const currentMonthYear = new Date().toISOString().substring(0, 7);
+  const today = getDateString();
+  const currentMonthYear = getDateString().slice(0, 7);
   if (oldSavings !== savings) {
     person.savings = savings;
     recordEvent(
@@ -3506,7 +3261,7 @@ function addPaycheck(personId) {
     );
     return;
   }
-  const paymentDate = new Date(selectedDate);
+  const paymentDate = parseDate(selectedDate);
   const monthApplied = `${paymentDate.getFullYear()}-${String(paymentDate.getMonth() + 1).padStart(2, '0')}`;
   const existingEntries = data.paycheckHistory.filter(
     (p) => p.personId === personId && p.date === selectedDate && p.type === 'salary',
@@ -3549,7 +3304,7 @@ function addBonus(personId) {
   }
   const bonusDate = getDateString(date);
   const today = getDateString();
-  const monthApplied = `${new Date(bonusDate).getFullYear()}-${String(new Date(bonusDate).getMonth() + 1).padStart(2, '0')}`;
+  const monthApplied = `${parseDate(bonusDate).getFullYear()}-${String(parseDate(bonusDate).getMonth() + 1).padStart(2, '0')}`;
   const bonus = {
     id: nextPaycheckId++,
     personId: personId,
@@ -3940,6 +3695,7 @@ function showEditPaycheckModal(paycheckId) {
     } else {
       if (paycheck.isAutoLogged && paycheck.date !== selectedDate && !paycheck.scheduledDate)
         paycheck.scheduledDate = paycheck.date;
+      paycheck.isEdited = true;
       paycheck.amount = amount;
       paycheck.date = selectedDate;
       paycheck.type = type;
@@ -3947,7 +3703,7 @@ function showEditPaycheckModal(paycheckId) {
       paycheck.employer = employer;
       paycheck.description = (description || type) + ' (edited)';
       paycheck.isHistorical = selectedDate < currentMonthStart;
-      paycheck.monthApplied = `${new Date(selectedDate).getFullYear()}-${String(new Date(selectedDate).getMonth() + 1).padStart(2, '0')}`;
+      paycheck.monthApplied = `${parseDate(selectedDate).getFullYear()}-${String(parseDate(selectedDate).getMonth() + 1).padStart(2, '0')}`;
       recordEvent(
         'Income Entry Edited',
         `Edited ${type}: ${formatCurrency(amount)} for ${paycheck.personName} on ${selectedDate}${employer ? ` from ${employer}` : ''}`,
@@ -4326,7 +4082,7 @@ function recordEvent(eventType, description) {
   }
   const eventEntry = {
     id: nextEventId++,
-    date: new Date().toISOString().split('T')[0],
+    date: getDateString(),
     event: eventType,
     description: description,
   };
@@ -4336,10 +4092,31 @@ function recordEvent(eventType, description) {
   }
   saveDataToLocalStorage();
 }
+function recordBillPayment(bill, date, months) {
+  const payment = {
+    id: data.billPaymentId++,
+    billId: bill.id,
+    billName: bill.name,
+    amount: bill.amount + (bill.overpayment || 0),
+    date: date,
+    category: bill.category,
+    billType: bill.billType || 'individual',
+    payer: bill.payer,
+    status: 'Auto-processed payment',
+  };
+  if (bill.isDebt) {
+    const interest = Math.round(bill.totalDebt * ((bill.interestRate || 0) / 100 / 12) * months * 100) / 100;
+    payment.amount = Math.min(payment.amount, Math.round((bill.totalDebt + interest) * 100) / 100);
+    payment.status = 'Auto-processed debt payment';
+    payment.interestPaid = interest;
+    payment.principalPaid = Math.round((payment.amount - interest) * 100) / 100;
+    bill.totalDebt = Math.max(0, Math.round((bill.totalDebt - payment.principalPaid) * 100) / 100);
+  }
+  data.billPayments.push(payment);
+}
 function processElapsedBills() {
   const today = getDateString();
   let billsUpdated = false;
-  let billPaymentsAdded = 0;
   if (!data.billPayments) data.billPayments = [];
   if (!data.billPaymentId) data.billPaymentId = 1;
   data.bills.forEach((bill) => {
@@ -4351,180 +4128,43 @@ function processElapsedBills() {
     }
     if (bill.isOneOff) {
       const billDate = getDateString(bill.date);
-      if (billDate <= today) {
-        const paymentExists = data.billPayments.some((payment) => payment.billId === bill.id);
-        if (!paymentExists) {
-          const paymentRecord = {
-            id: data.billPaymentId++,
-            billId: bill.id,
-            billName: bill.name,
-            amount: bill.amount,
-            date: billDate,
-            category: bill.category,
-            billType: bill.billType || 'individual',
-            payer: bill.payer,
-            status: 'Auto-processed one-off expense',
-          };
-          data.billPayments.push(paymentRecord);
-          billsUpdated = true;
-          billPaymentsAdded++;
-        }
+      if (billDate <= today && !data.billPayments.some((payment) => payment.billId === bill.id)) {
+        data.billPayments.push({
+          id: data.billPaymentId++,
+          billId: bill.id,
+          billName: bill.name,
+          amount: bill.amount,
+          date: billDate,
+          category: bill.category,
+          billType: bill.billType || 'individual',
+          payer: bill.payer,
+          status: 'Auto-processed one-off expense',
+        });
+        billsUpdated = true;
       }
       return;
     }
-    const billCreatedDate = getDateString(bill.dateCreated) || '1970-01-01';
-    let checkDate = new Date(billCreatedDate);
-    if (bill.frequency === 'monthly') {
-      checkDate = new Date(
-        new Date(billCreatedDate).getFullYear(),
-        new Date(billCreatedDate).getMonth(),
-        bill.day,
+    const schedule = billSchedule(bill);
+    if (!schedule) return;
+    const year = parseDate(schedule.created).getFullYear();
+    let index = 0;
+    const dueDate = () =>
+      getDateString(monthDay(year, schedule.startMonth + schedule.step * index, schedule.day));
+    while (dueDate() < schedule.created) index++;
+    for (; dueDate() <= today; index++) {
+      const date = dueDate();
+      const exists = data.billPayments.some(
+        (payment) => payment.billId === bill.id && isPaymentFor(payment, date),
       );
-      if (getDateString(checkDate) < billCreatedDate) {
-        checkDate.setMonth(checkDate.getMonth() + 1);
+      if (exists || (data.deletedBillPayments || []).includes(`${bill.id}:${date}`)) continue;
+      recordBillPayment(bill, date, schedule.step);
+      if (bill.isDebt && bill.totalDebt <= 0.01) {
+        recordEvent('Debt Paid Off', `${bill.name} debt fully paid off!`);
+        break;
       }
-      while (getDateString(checkDate) <= today) {
-        const paymentDate = getDateString(checkDate);
-        const monthStr = paymentDate.substring(0, 7);
-        const paymentExists = data.billPayments.some(
-          (payment) =>
-            payment.billId === bill.id && (payment.date === paymentDate || payment.date.startsWith(monthStr)),
-        );
-        const paymentDeleted = (data.deletedBillPayments || []).includes(`${bill.id}:${paymentDate}`);
-        if (!paymentExists && !paymentDeleted) {
-          const paymentAmount = bill.amount + (bill.overpayment || 0);
-          if (bill.isDebt) {
-            const monthlyRate = (bill.interestRate || 0) / 100 / 12;
-            const interest = Math.round(bill.totalDebt * monthlyRate * 100) / 100;
-            const principal = Math.round(Math.min(paymentAmount - interest, bill.totalDebt) * 100) / 100;
-            bill.totalDebt = Math.max(0, Math.round((bill.totalDebt - principal) * 100) / 100);
-            billsUpdated = true;
-            const paymentRecord = {
-              id: data.billPaymentId++,
-              billId: bill.id,
-              billName: bill.name,
-              amount: paymentAmount,
-              date: paymentDate,
-              category: bill.category,
-              billType: bill.billType || 'individual',
-              payer: bill.payer,
-              status: 'Auto-processed debt payment',
-              interestPaid: interest,
-              principalPaid: principal,
-            };
-            data.billPayments.push(paymentRecord);
-            billPaymentsAdded++;
-            if (bill.totalDebt <= 0.01) {
-              recordEvent('Debt Paid Off', `${bill.name} debt fully paid off!`);
-              break;
-            }
-          } else {
-            const paymentRecord = {
-              id: data.billPaymentId++,
-              billId: bill.id,
-              billName: bill.name,
-              amount: paymentAmount,
-              date: paymentDate,
-              category: bill.category,
-              billType: bill.billType || 'individual',
-              payer: bill.payer,
-              status: 'Auto-processed payment',
-            };
-            data.billPayments.push(paymentRecord);
-            billsUpdated = true;
-            billPaymentsAdded++;
-          }
-        }
-        checkDate.setMonth(checkDate.getMonth() + 1);
-        const daysInNextMonth = new Date(checkDate.getFullYear(), checkDate.getMonth() + 1, 0).getDate();
-        if (bill.day > daysInNextMonth) {
-          checkDate.setDate(daysInNextMonth);
-        } else {
-          checkDate.setDate(bill.day);
-        }
-      }
-      bill.date = getDateString(checkDate);
-      billsUpdated = true;
-    } else if (bill.frequency === 'quarterly') {
-      const billStartMonth = bill.startMonth || new Date(billCreatedDate).getMonth() + 1;
-      checkDate = new Date(new Date(billCreatedDate).getFullYear(), billStartMonth - 1, bill.day);
-      if (getDateString(checkDate) < billCreatedDate) {
-        checkDate.setMonth(checkDate.getMonth() + 3);
-      }
-      while (getDateString(checkDate) <= today) {
-        const paymentExists = data.billPayments.some(
-          (payment) => payment.billId === bill.id && payment.date === getDateString(checkDate),
-        );
-        const paymentDeletedQ = (data.deletedBillPayments || []).includes(
-          `${bill.id}:${getDateString(checkDate)}`,
-        );
-        if (!paymentExists && !paymentDeletedQ) {
-          const paymentAmount = bill.amount + (bill.overpayment || 0);
-          const paymentRecord = {
-            id: data.billPaymentId++,
-            billId: bill.id,
-            billName: bill.name,
-            amount: paymentAmount,
-            date: getDateString(checkDate),
-            category: bill.category,
-            billType: bill.billType || 'individual',
-            payer: bill.payer,
-            status: 'Auto-processed payment',
-          };
-          data.billPayments.push(paymentRecord);
-          billsUpdated = true;
-          billPaymentsAdded++;
-        }
-        checkDate.setMonth(checkDate.getMonth() + 3);
-        const daysInTargetMonth = new Date(checkDate.getFullYear(), checkDate.getMonth() + 1, 0).getDate();
-        if (bill.day > daysInTargetMonth) {
-          checkDate.setDate(daysInTargetMonth);
-        } else {
-          checkDate.setDate(bill.day);
-        }
-      }
-      bill.date = getDateString(checkDate);
-      billsUpdated = true;
-    } else if (bill.frequency === 'yearly' && bill.month) {
-      checkDate = new Date(new Date(billCreatedDate).getFullYear(), bill.month - 1, bill.day);
-      if (getDateString(checkDate) < billCreatedDate) {
-        checkDate.setFullYear(checkDate.getFullYear() + 1);
-      }
-      while (getDateString(checkDate) <= today) {
-        const paymentExists = data.billPayments.some(
-          (payment) => payment.billId === bill.id && payment.date === getDateString(checkDate),
-        );
-        const paymentDeletedY = (data.deletedBillPayments || []).includes(
-          `${bill.id}:${getDateString(checkDate)}`,
-        );
-        if (!paymentExists && !paymentDeletedY) {
-          const paymentAmount = bill.amount + (bill.overpayment || 0);
-          const paymentRecord = {
-            id: data.billPaymentId++,
-            billId: bill.id,
-            billName: bill.name,
-            amount: paymentAmount,
-            date: getDateString(checkDate),
-            category: bill.category,
-            billType: bill.billType || 'individual',
-            payer: bill.payer,
-            status: 'Auto-processed payment',
-          };
-          data.billPayments.push(paymentRecord);
-          billsUpdated = true;
-          billPaymentsAdded++;
-        }
-        checkDate.setFullYear(checkDate.getFullYear() + 1);
-        const daysInTargetMonth = new Date(checkDate.getFullYear(), bill.month, 0).getDate();
-        if (bill.day > daysInTargetMonth) {
-          checkDate.setDate(daysInTargetMonth);
-        } else {
-          checkDate.setDate(bill.day);
-        }
-      }
-      bill.date = getDateString(checkDate);
-      billsUpdated = true;
     }
+    bill.date = dueDate();
+    billsUpdated = true;
   });
   data.bills = data.bills.filter((bill) => !(bill.isDebt && bill.totalDebt <= 0.01));
   if (billsUpdated) {
@@ -4662,12 +4302,50 @@ function processImportBills() {
   if (billPaymentsAdded > 0) {
     data.eventHistory.push({
       id: nextEventId++,
-      date: new Date().toISOString().split('T')[0],
+      date: getDateString(),
       event: 'Import Bill Processing',
       description: `Added ${billPaymentsAdded} bill payments for past due dates during import processing`,
     });
   }
   return billPaymentsAdded > 0;
+}
+function logPaydays(person, settings, isDue) {
+  const anchorDay = parseDate(person.paymentDate).getDate();
+  let next = parseDate(settings.nextPaymentDate || person.paymentDate);
+  if (!['weekly', 'biweekly'].includes(person.frequency)) {
+    next = monthDay(next.getFullYear(), next.getMonth(), anchorDay);
+  }
+  let added = false;
+  while (isDue(getDateString(next))) {
+    const paymentDate = getDateString(next);
+    if (!isSalaryLogged(person.id, paymentDate, person.frequency)) {
+      const amount = settings.currentAmount || person.income;
+      data.paycheckHistory.push({
+        id: nextPaycheckId++,
+        personId: person.id,
+        personName: person.name,
+        type: 'salary',
+        amount: amount,
+        date: paymentDate,
+        description: `Auto-logged ${person.frequency} salary${person.employer ? ` - ${person.employer}` : ''}`,
+        employer: person.employer,
+        frequency: person.frequency,
+        isAutoLogged: true,
+        isHistorical: paymentDate !== getDateString(),
+        monthApplied: paymentDate.slice(0, 7),
+      });
+      data.eventHistory.push({
+        id: nextEventId++,
+        date: getDateString(),
+        event: 'Salary Auto-Logged',
+        description: `Auto-logged ${person.frequency} salary of ${formatCurrency(amount)} for ${person.name} on ${paymentDate}`,
+      });
+      added = true;
+    }
+    next = getNextPaymentDate(next, person.frequency, anchorDay);
+  }
+  settings.nextPaymentDate = getDateString(next);
+  return added;
 }
 function processElapsedIncome() {
   const today = getDateString();
@@ -4675,31 +4353,29 @@ function processElapsedIncome() {
   if (!data.peopleIncomeSettings) data.peopleIncomeSettings = {};
   data.people.forEach((person) => {
     if (!person.paymentDate || !person.income || !person.frequency) return;
-    const settings = data.peopleIncomeSettings && data.peopleIncomeSettings[person.id];
-    if (settings && settings.pendingIncomeChange) {
-      const pending = settings.pendingIncomeChange;
-      if (pending.date <= today) {
-        person.income = pending.income;
-        person.frequency = pending.frequency;
-        person.paymentDate = pending.paymentDate;
-        if (pending.employer !== undefined) person.employer = pending.employer;
-        settings.lastAmount = pending.income;
-        settings.lastFrequency = pending.frequency;
-        settings.lastPaymentDate = pending.paymentDate;
-        settings.nextPaymentDate = pending.date;
-        settings.currentAmount = pending.income;
-        delete settings.pendingIncomeChange;
-        data.eventHistory.push({
-          id: nextEventId++,
-          date: today,
-          event: 'Scheduled Income Change Applied',
-          description: `Applied scheduled income change for ${person.name}: ${formatCurrency(pending.income)} ${pending.frequency} from ${pending.date}`,
-        });
-        incomeUpdated = true;
-      }
+    const settings = data.peopleIncomeSettings[person.id];
+    const pending = settings && settings.pendingIncomeChange;
+    if (pending && pending.date <= today) {
+      if (logPaydays(person, settings, (date) => date < pending.date)) incomeUpdated = true;
+      person.income = pending.income;
+      person.frequency = pending.frequency;
+      person.paymentDate = pending.paymentDate;
+      if (pending.employer !== undefined) person.employer = pending.employer;
+      settings.lastAmount = pending.income;
+      settings.lastFrequency = pending.frequency;
+      settings.lastPaymentDate = pending.paymentDate;
+      settings.nextPaymentDate = pending.date;
+      settings.currentAmount = pending.income;
+      delete settings.pendingIncomeChange;
+      data.eventHistory.push({
+        id: nextEventId++,
+        date: today,
+        event: 'Scheduled Income Change Applied',
+        description: `Applied scheduled income change for ${person.name}: ${formatCurrency(pending.income)} ${pending.frequency} from ${pending.date}`,
+      });
+      incomeUpdated = true;
     }
-    const paymentStartDate = getDateString(person.paymentDate);
-    if (paymentStartDate > today) return;
+    if (getDateString(person.paymentDate) > today) return;
     if (!data.peopleIncomeSettings[person.id]) {
       data.peopleIncomeSettings[person.id] = {
         lastAmount: person.income,
@@ -4708,110 +4384,21 @@ function processElapsedIncome() {
         currentAmount: person.income,
       };
     }
-    const activeSettings = data.peopleIncomeSettings[person.id];
-    let paymentDateObj = new Date(getDateString(person.paymentDate));
-    let nextPayDate;
-    if (activeSettings.nextPaymentDate) {
-      nextPayDate = new Date(getDateString(activeSettings.nextPaymentDate));
-    } else {
-      nextPayDate = new Date(paymentDateObj);
-      if (getDateString(nextPayDate) > today) {
-        activeSettings.nextPaymentDate = getDateString(nextPayDate);
-        return;
-      }
-    }
-    const pendingForThisPerson =
-      data.peopleIncomeSettings[person.id] && data.peopleIncomeSettings[person.id].pendingIncomeChange;
-    while (getDateString(nextPayDate) <= today) {
-      const paymentDate = getDateString(nextPayDate);
-      const monthApplied = `${nextPayDate.getFullYear()}-${String(nextPayDate.getMonth() + 1).padStart(2, '0')}`;
-      if (pendingForThisPerson && paymentDate >= pendingForThisPerson.date) {
-        nextPayDate = getNextPaymentDate(nextPayDate, person.frequency);
-        continue;
-      }
-      if (!isSalaryLogged(person.id, paymentDate, person.frequency)) {
-        const currentAmount = activeSettings.currentAmount || person.income;
-        data.paycheckHistory.push({
-          id: nextPaycheckId++,
-          personId: person.id,
-          personName: person.name,
-          type: 'salary',
-          amount: currentAmount,
-          date: paymentDate,
-          description: `Auto-logged ${person.frequency} salary${person.employer ? ` - ${person.employer}` : ''}`,
-          employer: person.employer,
-          frequency: person.frequency,
-          isAutoLogged: true,
-          isHistorical: paymentDate !== today,
-          monthApplied: monthApplied,
-        });
-        incomeUpdated = true;
-        data.eventHistory.push({
-          id: nextEventId++,
-          date: getDateString(),
-          event: 'Salary Auto-Logged',
-          description: `Auto-logged ${person.frequency} salary of ${formatCurrency(currentAmount)} for ${person.name} on ${paymentDate}`,
-        });
-      }
-      nextPayDate = getNextPaymentDate(nextPayDate, person.frequency);
-    }
-    activeSettings.nextPaymentDate = getDateString(nextPayDate);
-    if (person.income !== activeSettings.currentAmount) {
-      let nextPayDateObj = new Date(getDateString(activeSettings.nextPaymentDate));
-      if (today < getDateString(nextPayDateObj)) {
-        activeSettings.currentAmount = person.income;
-      }
+    const active = data.peopleIncomeSettings[person.id];
+    if (logPaydays(person, active, (date) => date <= today)) incomeUpdated = true;
+    if (person.income !== active.currentAmount && today < active.nextPaymentDate) {
+      active.currentAmount = person.income;
     }
   });
   data.lastProcessedDate = today;
-  if (incomeUpdated) {
-    saveDataToLocalStorage();
-  }
+  if (incomeUpdated) saveDataToLocalStorage();
   return incomeUpdated;
 }
-function getNextPaymentDate(currentDate, frequency) {
-  const nextDate = new Date(currentDate.getTime());
-  switch (frequency) {
-    case 'weekly':
-      nextDate.setDate(currentDate.getDate() + 7);
-      break;
-    case 'biweekly':
-      nextDate.setDate(currentDate.getDate() + 14);
-      break;
-    case 'monthly':
-      const currentDay = currentDate.getDate();
-      const nextMonth = currentDate.getMonth() + 1;
-      const nextYear = nextMonth > 11 ? currentDate.getFullYear() + 1 : currentDate.getFullYear();
-      const actualNextMonth = nextMonth > 11 ? 0 : nextMonth;
-      const daysInNextMonth = new Date(nextYear, actualNextMonth + 1, 0).getDate();
-      const actualDay = currentDay > daysInNextMonth ? daysInNextMonth : currentDay;
-      nextDate.setFullYear(nextYear);
-      nextDate.setMonth(actualNextMonth);
-      nextDate.setDate(actualDay);
-      break;
-    case 'quarterly':
-      const currentDayQ = currentDate.getDate();
-      const nextMonthQ = currentDate.getMonth() + 3;
-      const nextYearQ = nextMonthQ > 11 ? currentDate.getFullYear() + 1 : currentDate.getFullYear();
-      const actualNextMonthQ = nextMonthQ > 11 ? nextMonthQ - 12 : nextMonthQ;
-      const daysInTargetMonthQ = new Date(nextYearQ, actualNextMonthQ + 1, 0).getDate();
-      const actualDayQ = currentDayQ > daysInTargetMonthQ ? daysInTargetMonthQ : currentDayQ;
-      nextDate.setFullYear(nextYearQ);
-      nextDate.setMonth(actualNextMonthQ);
-      nextDate.setDate(actualDayQ);
-      break;
-    case 'yearly':
-      const currentDayY = currentDate.getDate();
-      const currentMonthY = currentDate.getMonth();
-      const nextYearY = currentDate.getFullYear() + 1;
-      const daysInTargetMonthY = new Date(nextYearY, currentMonthY + 1, 0).getDate();
-      const actualDayY = currentDayY > daysInTargetMonthY ? daysInTargetMonthY : currentDayY;
-      nextDate.setFullYear(nextYearY);
-      nextDate.setMonth(currentMonthY);
-      nextDate.setDate(actualDayY);
-      break;
-  }
-  return nextDate;
+function getNextPaymentDate(currentDate, frequency, anchorDay = currentDate.getDate()) {
+  const days = { weekly: 7, biweekly: 14 }[frequency];
+  if (days) return new Date(currentDate.getFullYear(), currentDate.getMonth(), currentDate.getDate() + days);
+  const months = { monthly: 1, quarterly: 3, yearly: 12 }[frequency] || 0;
+  return monthDay(currentDate.getFullYear(), currentDate.getMonth() + months, anchorDay);
 }
 function processImportIncome() {
   const payCheckCountBefore = data.paycheckHistory.length;
@@ -4820,7 +4407,7 @@ function processImportIncome() {
   if (payChecksAdded > 0) {
     data.eventHistory.push({
       id: nextEventId++,
-      date: new Date().toISOString().split('T')[0],
+      date: getDateString(),
       event: 'Import Income Processing',
       description: `Added ${payChecksAdded} missing paychecks for all users during import processing`,
     });
@@ -4897,18 +4484,8 @@ function calculateJointBillTransfers() {
   const consolidatedTransfers = {};
   const personToPersonDebts = {};
   jointBills.forEach((bill) => {
-    let monthlyAmount;
-    if (bill.isOneOff) {
-      const billDate = new Date(bill.date);
-      const today = new Date();
-      if (billDate.getMonth() === today.getMonth() && billDate.getFullYear() === today.getFullYear()) {
-        monthlyAmount = bill.amount + (bill.overpayment || 0);
-      } else {
-        return;
-      }
-    } else {
-      monthlyAmount = frequencyToMonthly(bill.amount + (bill.overpayment || 0), bill.frequency);
-    }
+    const monthlyAmount = monthlyBillAmount(bill);
+    if (!monthlyAmount) return;
     const payerId = parseInt(bill.payer);
     const payer = data.people.find((p) => p.id === payerId);
     if (!payer) return;
@@ -4976,18 +4553,8 @@ function calculateJointBillTransfers() {
     }
   });
   jointAccountBills.forEach((bill) => {
-    let monthlyAmount;
-    if (bill.isOneOff) {
-      const billDate = new Date(bill.date);
-      const today = new Date();
-      if (billDate.getMonth() === today.getMonth() && billDate.getFullYear() === today.getFullYear()) {
-        monthlyAmount = bill.amount + (bill.overpayment || 0);
-      } else {
-        return;
-      }
-    } else {
-      monthlyAmount = frequencyToMonthly(bill.amount + (bill.overpayment || 0), bill.frequency);
-    }
+    const monthlyAmount = monthlyBillAmount(bill);
+    if (!monthlyAmount) return;
     data.people.forEach((person) => {
       const personShare = calculateWeightedShare(monthlyAmount, person.id, data.weightedBills);
       if (personShare > 0) {
@@ -5016,7 +4583,7 @@ function createYearlyIncomeView(personId) {
   const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   const yearData = {};
   paychecks.forEach((paycheck) => {
-    const date = new Date(getDateString(paycheck.date));
+    const date = parseDate(paycheck.date);
     const year = date.getFullYear();
     const month = date.getMonth();
     if (!yearData[year]) {
@@ -5148,7 +4715,7 @@ function toggleBillFrequencyOptions() {
 }
 function generateBillDate(day, month, frequency, startMonth) {
   const today = getDateString();
-  const todayDate = new Date(today);
+  const todayDate = parseDate(today);
   let billDate;
   if (frequency === 'monthly') {
     billDate = new Date(todayDate.getFullYear(), todayDate.getMonth(), day);
@@ -5199,7 +4766,7 @@ function generateBillDate(day, month, frequency, startMonth) {
 }
 function isPaydayOnDate(person, day, month, year) {
   if (!person.paymentDate || !person.frequency) return false;
-  const paymentDate = new Date(person.paymentDate);
+  const paymentDate = parseDate(person.paymentDate);
   const checkDate = new Date(year, month, day);
   if (person.frequency === 'monthly') {
     const payDay = paymentDate.getDate();
@@ -5211,12 +4778,12 @@ function isPaydayOnDate(person, day, month, year) {
   }
   if (person.frequency === 'weekly') {
     const timeDiff = checkDate.getTime() - paymentDate.getTime();
-    const daysDiff = Math.floor(timeDiff / (1000 * 60 * 60 * 24));
+    const daysDiff = Math.round(timeDiff / (1000 * 60 * 60 * 24));
     return daysDiff >= 0 && daysDiff % 7 === 0;
   }
   if (person.frequency === 'biweekly') {
     const timeDiff = checkDate.getTime() - paymentDate.getTime();
-    const daysDiff = Math.floor(timeDiff / (1000 * 60 * 60 * 24));
+    const daysDiff = Math.round(timeDiff / (1000 * 60 * 60 * 24));
     return daysDiff >= 0 && daysDiff % 14 === 0;
   }
   if (person.frequency === 'quarterly') {
@@ -5479,6 +5046,7 @@ function showEditBillPaymentModal(paymentId) {
       hideModal();
       return;
     }
+    if (livePayment.date !== date && !livePayment.scheduledDate) livePayment.scheduledDate = livePayment.date;
     livePayment.amount = amount;
     livePayment.date = date;
     livePayment.billName = billName;
@@ -6077,7 +5645,7 @@ function updateBillsList() {
     .filter((b) => {
       if (b.isDeleted) return false;
       if (b.isOneOff) {
-        const billDate = new Date(b.date);
+        const billDate = parseDate(b.date);
         return billDate.getMonth() === currentMonth && billDate.getFullYear() === currentYear;
       }
       if (b.isDebt && b.totalDebt <= 0.01) {
@@ -6171,7 +5739,7 @@ function createBillItem(bill) {
   const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   let dueText;
   if (bill.isOneOff) {
-    const billDate = new Date(bill.date);
+    const billDate = parseDate(bill.date);
     dueText = `${billDate.getDate()} ${monthNames[billDate.getMonth()]} ${billDate.getFullYear()}`;
   } else if (bill.frequency === 'yearly' && bill.month) {
     dueText = `Day ${bill.day} of ${monthNames[bill.month - 1]}`;
@@ -6246,37 +5814,20 @@ function updateOverview() {
   const today = new Date();
   const currentYear = today.getFullYear();
   const currentMonth = today.getMonth();
-  const currentMonthStr = `${currentYear}-${String(currentMonth + 1).padStart(2, '0')}`;
-  const todayStr = getDateString();
   const daysInMonth = new Date(currentYear, currentMonth + 1, 0).getDate();
   let billsTotal = 0;
-  let incomeTotal = 0;
   for (let d = 1; d <= daysInMonth; d++) {
-    const dayDate = new Date(currentYear, currentMonth, d);
-    const dayEvents = getDayEvents(dayDate);
-    getBillItemsFromEvents(dayEvents).forEach((bill) => {
-      billsTotal += bill.amount;
-    });
-    getOneOffItemsFromEvents(dayEvents).forEach((oneOff) => {
-      billsTotal += oneOff.amount;
+    const dayEvents = getDayEvents(new Date(currentYear, currentMonth, d));
+    [...dayEvents.billItems, ...dayEvents.oneOffItems].forEach((item) => {
+      billsTotal += item.amount;
     });
   }
-  for (let d = 1; d <= daysInMonth; d++) {
-    const dayDate = new Date(currentYear, currentMonth, d);
-    const dayEvents = getDayEvents(dayDate);
-    getPaydayItemsFromEvents(dayEvents).forEach((p) => {
-      incomeTotal += p.amount || 0;
-    });
-    getBonusItemsFromEvents(dayEvents).forEach((p) => {
-      incomeTotal += p.amount || 0;
-    });
-  }
+  const incomeTotal = data.people.reduce((sum, person) => sum + calculateMonthlyBudget(person), 0);
   const totalMonthlySavings = data.people.reduce((sum, person) => sum + (person.savings || 0), 0);
   const totalMonthlyExpenses = data.people.reduce((sum, person) => sum + (person.expenses || 0), 0);
-  if (data.incomePeriod === 'payday') {
-    incomeTotal = data.people.reduce((sum, person) => sum + calculateMonthlyBudget(person), 0);
-  }
   $('paydayPeriodTick').style.opacity = data.incomePeriod === 'payday' ? '1' : '0';
+  $('totalIncome').dataset.value = incomeTotal;
+  $('totalBills').dataset.value = billsTotal;
   $('totalIncome').textContent = formatCurrency(incomeTotal);
   $('totalBills').textContent = formatCurrency(billsTotal);
   $('totalSavings').textContent = formatCurrency(totalMonthlySavings);
@@ -6291,140 +5842,37 @@ function updateOverview() {
   resetCalendarToCurrentMonth();
   data.people.forEach((p) => updatePersonOverview(p.id));
 }
-function getBillItemsFromEvents(dayEvents) {
-  if (!dayEvents.billText) return [];
-  const billItems = [];
-  const billTextWithoutHTML = dayEvents.billText.replace(/<[^>]*>/g, '|');
-  const billParts = billTextWithoutHTML.split('|').filter((part) => part.trim() && part.includes(':'));
-  billParts.forEach((part) => {
-    const nameAmountParts = part.split(':');
-    if (nameAmountParts.length === 2) {
-      const name = nameAmountParts[0].trim().replace(/\s*\(edited\)\s*$/, '');
-      const amountStr = nameAmountParts[1].trim();
-      const amount = parseFloat(amountStr.replace(/[£$€¥,]/g, '')) || 0;
-      billItems.push({ name, amount });
-    }
-  });
-  return billItems;
-}
-function getOneOffItemsFromEvents(dayEvents) {
-  if (!dayEvents.oneOffText) return [];
-  const oneOffItems = [];
-  const oneOffTextWithoutHTML = dayEvents.oneOffText.replace(/<[^>]*>/g, '|');
-  const oneOffParts = oneOffTextWithoutHTML.split('|').filter((part) => part.trim() && part.includes(':'));
-  oneOffParts.forEach((part) => {
-    const nameAmountParts = part.split(':');
-    if (nameAmountParts.length === 2) {
-      const name = nameAmountParts[0].trim();
-      const amountStr = nameAmountParts[1].trim();
-      const amount = parseFloat(amountStr.replace(/[£$€¥,]/g, '')) || 0;
-      oneOffItems.push({ name, amount });
-    }
-  });
-  return oneOffItems;
-}
 function updatePeopleOverview() {
   const container = $('peopleOverview');
   container.innerHTML = '';
   container.classList.toggle('three-col', data.people.length === 3);
   container.classList.toggle('single-col', data.people.length === 1);
   const hasJointBills = data.bills.some((b) => b.billType === 'joint' && !b.isDeleted);
-  const today = new Date();
-  const currentMonth = today.getMonth();
-  const currentYear = today.getFullYear();
   let totalNetMonthlyFromPeople = 0;
   data.people.forEach((person) => {
     const monthlyIncome = calculateMonthlyBudget(person);
     const monthlySavings = person.savings || 0;
     const monthlyExpenses = person.expenses || 0;
-    const individualBills = data.bills.filter(
-      (b) => b.billType === 'individual' && b.payer === person.id && !b.isDeleted,
-    );
     let individualBillsMonthly = 0;
-    let quarterlySetAside = 0;
-    let yearlySetAside = 0;
-    const currentMonthStr = `${currentYear}-${String(currentMonth + 1).padStart(2, '0')}`;
-    individualBills.forEach((bill) => {
-      const totalAmount = bill.amount + (bill.overpayment || 0);
-      if (bill.isOneOff) {
-        const billDate = new Date(bill.date);
-        if (billDate.getMonth() === currentMonth && billDate.getFullYear() === currentYear) {
-          const payment = data.billPayments.find(
-            (p) => p.billId === bill.id && p.date.startsWith(currentMonthStr),
-          );
-          individualBillsMonthly += payment ? payment.amount : totalAmount;
-        }
-      } else if (bill.frequency === 'monthly') {
-        const payment = data.billPayments.find(
-          (p) => p.billId === bill.id && p.date.startsWith(currentMonthStr),
-        );
-        individualBillsMonthly += payment ? payment.amount : totalAmount;
-      } else if (bill.frequency === 'quarterly') {
-        quarterlySetAside += calculateSetAsideAmount(
-          totalAmount,
-          'quarterly',
-          bill.isDebt,
-          bill.interestRate,
-          bill.totalDebt,
-        );
-      } else if (bill.frequency === 'yearly') {
-        yearlySetAside += calculateSetAsideAmount(
-          totalAmount,
-          'yearly',
-          bill.isDebt,
-          bill.interestRate,
-          bill.totalDebt,
-        );
-      }
-    });
     let jointBillsShare = 0;
-    let jointQuarterlySetAside = 0;
-    let jointYearlySetAside = 0;
-    const jointBills = data.bills.filter((b) => b.billType === 'joint' && !b.isDeleted);
-    jointBills.forEach((bill) => {
-      const totalAmount = bill.amount + (bill.overpayment || 0);
-      const payment = data.billPayments.find(
-        (p) => p.billId === bill.id && p.date.startsWith(currentMonthStr),
-      );
-      const effectiveAmount = payment ? payment.amount : totalAmount;
-      const personShare = calculateWeightedShare(effectiveAmount, person.id, data.weightedBills);
-      if (bill.isOneOff) {
-        const billDate = new Date(bill.date);
-        if (billDate.getMonth() === currentMonth && billDate.getFullYear() === currentYear) {
-          jointBillsShare += personShare;
-        }
-      } else if (bill.frequency === 'monthly') {
-        jointBillsShare += personShare;
-      } else if (bill.frequency === 'quarterly') {
-        const setAsideAmount = calculateSetAsideAmount(
-          effectiveAmount,
-          'quarterly',
-          bill.isDebt,
-          bill.interestRate,
-          bill.totalDebt,
-        );
-        jointQuarterlySetAside += calculateWeightedShare(setAsideAmount, person.id, data.weightedBills);
-      } else if (bill.frequency === 'yearly') {
-        const setAsideAmount = calculateSetAsideAmount(
-          effectiveAmount,
-          'yearly',
-          bill.isDebt,
-          bill.interestRate,
-          bill.totalDebt,
-        );
-        jointYearlySetAside += calculateWeightedShare(setAsideAmount, person.id, data.weightedBills);
-      }
-    });
-    const totalQuarterlySetAside = quarterlySetAside + jointQuarterlySetAside;
-    const totalYearlySetAside = yearlySetAside + jointYearlySetAside;
+    let setAside = 0;
+    data.bills
+      .filter((b) => !b.isDeleted && (b.billType === 'joint' || b.payer === person.id))
+      .forEach((bill) => {
+        const joint = bill.billType === 'joint';
+        const amount = monthlyBillAmount(bill);
+        const share = joint ? calculateWeightedShare(amount, person.id, data.weightedBills) : amount;
+        if (!bill.isOneOff && bill.frequency !== 'monthly') setAside += share;
+        else if (joint) jointBillsShare += share;
+        else individualBillsMonthly += share;
+      });
     const netMonthly =
       monthlyIncome -
       monthlySavings -
       monthlyExpenses -
       individualBillsMonthly -
       jointBillsShare -
-      totalQuarterlySetAside -
-      totalYearlySetAside;
+      setAside;
     totalNetMonthlyFromPeople += netMonthly;
     const personCard = document.createElement('div');
     personCard.className = 'person-card';
@@ -6450,11 +5898,11 @@ function updatePeopleOverview() {
                     <span class="info-value">${formatCurrency(individualBillsMonthly)}</span>
                 </div>
                 ${
-                  totalQuarterlySetAside + totalYearlySetAside > 0
+                  setAside > 0
                     ? `
                     <div class="info-item">
                         <span class="info-label">Set aside for Non-Monthly Bills</span>
-                        <span class="info-value">${formatCurrency(totalQuarterlySetAside + totalYearlySetAside)}/month</span>
+                        <span class="info-value">${formatCurrency(setAside)}/month</span>
                     </div>
                 `
                     : ''
@@ -6502,7 +5950,7 @@ function updatePeopleOverview() {
     }
     container.appendChild(personCard);
   });
-  const incomeTotal = parseFloat($('totalIncome').textContent.replace(/[£$€¥,]/g, '')) || 0;
+  const incomeTotal = Number($('totalIncome').dataset.value) || 0;
   $('totalLeftover').textContent = formatCurrency(totalNetMonthlyFromPeople);
   $('leftoverPercentage').textContent = incomeTotal
     ? `${((totalNetMonthlyFromPeople / incomeTotal) * 100).toFixed(1)}%`
@@ -6526,19 +5974,7 @@ function updateInsightsOverview(leftover) {
   data.bills
     .filter((b) => !b.isDeleted && discretionaryCategories.includes(b.category))
     .forEach((bill) => {
-      const amt = bill.amount + (bill.overpayment || 0);
-      if (bill.isOneOff) {
-        const billDate = new Date(bill.date);
-        if (billDate.getMonth() === currentMonth && billDate.getFullYear() === currentYear) {
-          discretionaryTotal += amt;
-        }
-      } else if (bill.frequency === 'monthly') {
-        discretionaryTotal += amt;
-      } else if (bill.frequency === 'quarterly') {
-        discretionaryTotal += amt / 3;
-      } else if (bill.frequency === 'yearly') {
-        discretionaryTotal += amt / 12;
-      }
+      discretionaryTotal += monthlyBillAmount(bill);
     });
   const currentSavings = data.people.reduce((sum, person) => sum + (person.savings || 0), 0);
   const activeDebts = data.bills.filter((b) => b.isDebt && b.totalDebt > 0.01 && !b.isDeleted);
@@ -6557,8 +5993,8 @@ function updateInsightsOverview(leftover) {
   insightsOverview.style.display = 'block';
   insightsList.innerHTML = '';
   if (hasDiscretionary || hasMultipleDebtInterest) {
-    const incomeTotal = parseFloat($('totalIncome').textContent.replace(/[£$€¥,]/g, '')) || 0;
-    const billsTotal = parseFloat($('totalBills').textContent.replace(/[£$€¥,]/g, '')) || 0;
+    const incomeTotal = Number($('totalIncome').dataset.value) || 0;
+    const billsTotal = Number($('totalBills').dataset.value) || 0;
     const discretionaryGroup = document.createElement('div');
     discretionaryGroup.className = 'bills-group';
     let discretionaryHTML = '';
@@ -6722,8 +6158,7 @@ function updateDebtOverview() {
   });
 }
 function createDebtItem(debt) {
-  const monthlyPayment = frequencyToMonthly(debt.amount, debt.frequency);
-  const totalWithOverpayment = monthlyPayment + (debt.overpayment || 0);
+  const totalWithOverpayment = frequencyToMonthly(debt.amount + (debt.overpayment || 0), debt.frequency);
   const debtCalc = calculateDebtInfo(debt);
   const debtItem = document.createElement('div');
   debtItem.className = 'bill-item';
@@ -6769,28 +6204,18 @@ function getTransferBreakdown(personId) {
   data.bills
     .filter((b) => !b.isDeleted && b.billType === 'joint')
     .forEach((bill) => {
-      const amt = bill.amount + (bill.overpayment || 0);
+      const share = calculateWeightedShare(monthlyBillAmount(bill), personId, data.weightedBills);
+      if (share < 0.01) return;
       if (bill.isOneOff) {
-        const billDate = new Date(bill.date);
-        if (billDate.getMonth() === currentMonth && billDate.getFullYear() === currentYear) {
-          const share = calculateWeightedShare(amt, personId, data.weightedBills);
-          if (share >= 0.01)
-            items.push({ name: bill.name, share, day: billDate.getDate(), label: 'one-off' });
-        }
+        items.push({ name: bill.name, share, day: parseDate(bill.date).getDate(), label: 'one-off' });
         return;
       }
-      const share = calculateWeightedShare(
-        frequencyToMonthly(amt, bill.frequency),
-        personId,
-        data.weightedBills,
-      );
-      if (share < 0.01) return;
       const payment = (data.billPayments || []).find(
         (p) =>
           p.billId === bill.id &&
           p.date.startsWith(`${currentYear}-${String(currentMonth + 1).padStart(2, '0')}`),
       );
-      const day = payment ? new Date(payment.date).getDate() : bill.day || 1;
+      const day = payment ? parseDate(payment.date).getDate() : bill.day || 1;
       const label = bill.frequency !== 'monthly' ? bill.frequency : null;
       items.push({ name: bill.name, share, day, label });
     });
@@ -7099,7 +6524,7 @@ function createPersonTab(person) {
             </div>
             <div class="form-group">
                 <label for="paycheckDate-${person.id}">Date</label>
-                <input type="date" id="paycheckDate-${person.id}" max="${new Date().toISOString().split('T')[0]}">
+                <input type="date" id="paycheckDate-${person.id}" max="${getDateString()}">
             </div>
             <div class="form-group">
                 <label for="paycheckEmployer-${person.id}">Employer (Optional)</label>
@@ -7118,7 +6543,7 @@ function createPersonTab(person) {
             </div>
             <div class="form-group">
                 <label for="bonusDate-${person.id}">Date Received</label>
-                <input type="date" id="bonusDate-${person.id}" max="${new Date().toISOString().split('T')[0]}">
+                <input type="date" id="bonusDate-${person.id}" max="${getDateString()}">
             </div>
             <div class="form-group">
                 <label for="bonusEmployer-${person.id}">Source (Optional)</label>
@@ -7172,7 +6597,7 @@ function updatePersonBasic(personId) {
   person.name = name;
   data.eventHistory.push({
     id: nextEventId++,
-    date: new Date().toISOString().split('T')[0],
+    date: getDateString(),
     event: 'Person Updated',
     description: `Updated ${name}'s basic settings`,
   });
@@ -7239,7 +6664,7 @@ function updateOneOffOverview() {
       b.isOneOff &&
       !b.isDeleted &&
       (() => {
-        const billDate = new Date(b.date);
+        const billDate = parseDate(b.date);
         return billDate.getMonth() === currentMonth && billDate.getFullYear() === currentYear;
       })(),
   );
@@ -7321,7 +6746,7 @@ function createOneOffItem(expense) {
     expense.payer === 'joint' ? 'Joint' : data.people.find((p) => p.id === expense.payer)?.name || 'Unknown';
   const oneOffItem = document.createElement('div');
   oneOffItem.className = 'bill-item';
-  const billDate = new Date(expense.date);
+  const billDate = parseDate(expense.date);
   const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   const dueText = `${billDate.getDate()} ${monthNames[billDate.getMonth()]} ${billDate.getFullYear()}`;
   const showPaidBy = data.people.length > 1 && expense.billType === 'joint';
@@ -8025,7 +7450,7 @@ function customDeleteBillPaymentFromModal(paymentId) {
         originalBill.deletedDate = getDateString();
       } else if (originalBill) {
         if (!data.deletedBillPayments) data.deletedBillPayments = [];
-        const key = `${payment.billId}:${payment.date}`;
+        const key = `${payment.billId}:${payment.scheduledDate || payment.date}`;
         if (!data.deletedBillPayments.includes(key)) {
           data.deletedBillPayments.push(key);
         }
